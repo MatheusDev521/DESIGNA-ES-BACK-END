@@ -58,6 +58,8 @@ def preencher_pagina(page, d, semana, locais):
         "900_4_Text_SanSerif": f"{d.get('numero', '')}. {d.get('parte', '')}".strip(". "),
     }
 
+    marcar = []  # retângulos das checkboxes que recebem o ✓
+
     for widget in page.widgets():
         nome = widget.field_name
 
@@ -69,9 +71,32 @@ def preencher_pagina(page, d, semana, locais):
             widget.update()
 
         elif nome in CHECKBOX_MAP:
-            local = CHECKBOX_MAP[nome]
-            widget.field_value = widget.on_state() if local in locais else False
+            # A caixa fica sempre desmarcada (só o quadrado vazio);
+            # o ✓ é desenhado à mão logo abaixo, no tamanho certo.
+            if CHECKBOX_MAP[nome] in locais:
+                marcar.append(widget.rect)
+            widget.field_value = False
             widget.update()
+
+    for r in marcar:
+        desenhar_check(page, r)
+
+
+def desenhar_check(page, r):
+    """Desenha um ✓ proporcional dentro do retângulo da checkbox."""
+    w, h = r.width, r.height
+    pontos = [
+        fitz.Point(r.x0 + 0.22 * w, r.y0 + 0.52 * h),  # início, à esquerda
+        fitz.Point(r.x0 + 0.42 * w, r.y0 + 0.74 * h),  # ponta de baixo
+        fitz.Point(r.x0 + 0.80 * w, r.y0 + 0.24 * h),  # fim, em cima à direita
+    ]
+    page.draw_polyline(
+        pontos,
+        color=(0, 0, 0),
+        width=max(1, w * 0.12),
+        lineCap=1,   # pontas arredondadas
+        lineJoin=1,  # dobra arredondada
+    )
 
 
 def gerar_pdf_bytes(itens):
