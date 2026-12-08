@@ -1,6 +1,5 @@
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
-from pypdf import PdfReader, PdfWriter
 from datetime import datetime
 import fitz  # PyMuPDF
 import os, io, traceback
@@ -16,51 +15,105 @@ CORS(app, origins=[
 ])
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+MODELO_PDF = os.path.join(BASE, "designacao.pdf")
+
+# Tamanho de fonte fixo dos campos de texto.
+# Antes o tamanho ficava a critério do leitor de PDF, e cada um decidia diferente.
+TAMANHO_FONTE = 11
+TAMANHO_MINIMO = 7
+
+CHECKBOX_MAP = {
+    "900_5_CheckBox": "principal",
+    "900_6_CheckBox": "salaB",
+    "900_7_CheckBox": "salaC",
+}
 
 
+# ------------------------------------------------------------
+# FUNÇÕES AUXILIARES
+# ------------------------------------------------------------
+def formatar_semana(semana_raw):
+    """Converte AAAA-MM-DD para DD/MM/AAAA (ou devolve como veio)."""
+    try:
+        return datetime.strptime(semana_raw, "%Y-%m-%d").strftime("%d/%m/%Y")
+    except ValueError:
+        return semana_raw
+
+
+def fonte_que_cabe(texto, largura):
+    """Diminui a fonte até o texto caber na largura do campo."""
+    tamanho = TAMANHO_FONTE
+    while (tamanho > TAMANHO_MINIMO and
+           fitz.get_text_length(texto, fontname="helv", fontsize=tamanho) > largura - 4):
+        tamanho -= 0.5
+    return tamanho
+
+
+def preencher_pagina(page, d, semana, locais):
+    """Preenche os campos de uma página do modelo com uma designação."""
+    texto_map = {
+        "900_1_Text_SanSerif": d.get("nome", ""),
+        "900_2_Text_SanSerif": d.get("ajudante", ""),
+        "900_3_Text_SanSerif": semana,
+        "900_4_Text_SanSerif": f"{d.get('numero', '')}. {d.get('parte', '')}".strip(". "),
+    }
+
+    for widget in page.widgets():
+        nome = widget.field_name
+
+        if nome in texto_map:
+            valor = texto_map[nome]
+            widget.field_value = valor
+            widget.text_font = "Helv"
+            widget.text_fontsize = fonte_que_cabe(valor, widget.rect.width)
+            widget.update()
+
+        elif nome in CHECKBOX_MAP:
+            local = CHECKBOX_MAP[nome]
+            widget.field_value = widget.on_state() if local in locais else False
+            widget.update()
+
+
+def gerar_pdf_bytes(itens):
+    """
+    Recebe uma lista de (designacao, semana, locais) e devolve
+    um único PDF (bytes) com uma página por designação.
+    """
+    saida = fitz.open()
+
+    for d, semana, locais in itens:
+        doc = fitz.open(MODELO_PDF)
+        preencher_pagina(doc[0], d, semana, locais)
+
+        # "Assa" os campos na página: o texto vira conteúdo fixo,
+        # então todo leitor (celular, PC, impressora) mostra igual.
+        # Também evita conflito de campos com o mesmo nome ao juntar páginas.
+        doc.bake()
+
+        saida.insert_pdf(doc)
+        doc.close()
+
+    dados = saida.tobytes(garbage=3, deflate=True)
+    paginas = len(saida)
+    saida.close()
+    return dados, paginas
+
+
+# ------------------------------------------------------------
+# PNG de uma designação
+# ------------------------------------------------------------
 @app.route("/gerar-png", methods=["POST"])
 def gerar_png():
     try:
         dados = request.get_json()
 
-        semana_raw = dados.get("semana", "")
+        semana     = formatar_semana(dados.get("semana", ""))
         locais     = dados.get("locais", [])
         designacao = dados.get("designacao", {})
 
-        try:
-            semana = datetime.strptime(semana_raw, "%Y-%m-%d").strftime("%d/%m/%Y")
-        except ValueError:
-            semana = semana_raw
-
-        input_path = os.path.join(BASE, "designacao.pdf")
-
-        doc = fitz.open(input_path)
+        doc = fitz.open(MODELO_PDF)
         page = doc[0]
-
-        checkbox_map = {
-            "900_5_CheckBox": "principal",
-            "900_6_CheckBox": "salaB",
-            "900_7_CheckBox": "salaC",
-        }
-
-        texto_map = {
-            "900_1_Text_SanSerif": designacao.get("nome", ""),
-            "900_2_Text_SanSerif": designacao.get("ajudante", ""),
-            "900_3_Text_SanSerif": semana,
-            "900_4_Text_SanSerif": f"{designacao.get('numero', '')}. {designacao.get('parte', '')}".strip(". "),
-        }
-
-        for widget in page.widgets():
-            nome = widget.field_name
-
-            if nome in texto_map:
-                widget.field_value = texto_map[nome]
-                widget.update()
-
-            elif nome in checkbox_map:
-                local = checkbox_map[nome]
-                widget.field_value = widget.on_state() if local in locais else False
-                widget.update()
+        preencher_pagina(page, designacao, semana, locais)
 
         # Renderiza direto para PNG via PyMuPDF (sem Poppler)
         mat = fitz.Matrix(300 / 72, 300 / 72)  # 300 dpi
@@ -82,67 +135,31 @@ def gerar_png():
         return jsonify({"erro": str(e)}), 500
 
 
+# ------------------------------------------------------------
+# PDF de uma semana
+# ------------------------------------------------------------
 @app.route("/gerar-pdf", methods=["POST"])
 def gerar_pdf():
     try:
         dados = request.get_json()
 
-        semana_raw  = dados.get("semana", "")
+        semana      = formatar_semana(dados.get("semana", ""))
         locais      = dados.get("locais", [])
         designacoes = dados.get("designacoes", [])
 
-        try:
-            semana = datetime.strptime(semana_raw, "%Y-%m-%d").strftime("%d/%m/%Y")
-        except ValueError:
-            semana = semana_raw
+        if not designacoes:
+            return jsonify({"erro": "Nenhuma designação enviada"}), 400
 
-        pdfs_gerados = []
+        itens = [(d, semana, locais) for d in designacoes]
+        pdf_bytes, _ = gerar_pdf_bytes(itens)
 
-        for d in designacoes:
-            input_path = os.path.join(BASE, "designacao.pdf")
-            reader = PdfReader(input_path)
-            writer = PdfWriter()
-            writer.append(reader)
-
-            campos = {
-                "900_1_Text_SanSerif": d.get("nome", ""),
-                "900_2_Text_SanSerif": d.get("ajudante", ""),
-                "900_3_Text_SanSerif": semana,
-                "900_4_Text_SanSerif": f"{d.get('numero', '')}. {d.get('parte', '')}".strip(". "),
-                "900_5_CheckBox": "/Yes" if "principal" in locais else "/Off",
-                "900_6_CheckBox": "/Yes" if "salaB"     in locais else "/Off",
-                "900_7_CheckBox": "/Yes" if "salaC"     in locais else "/Off",
-            }
-
-            writer.update_page_form_field_values(
-                writer.pages[0], campos, auto_regenerate=False
-            )
-
-            buffer = io.BytesIO()
-            writer.write(buffer)
-            pdfs_gerados.append(buffer.getvalue())
-
-        if len(pdfs_gerados) == 1:
-            return send_file(
-                io.BytesIO(pdfs_gerados[0]),
-                mimetype="application/pdf",
-                as_attachment=True,
-                download_name="designacao.pdf"
-            )
-
-        merged_writer = PdfWriter()
-        for pdf_bytes in pdfs_gerados:
-            merged_writer.append(PdfReader(io.BytesIO(pdf_bytes)))
-
-        output = io.BytesIO()
-        merged_writer.write(output)
-        output.seek(0)
+        nome = "designacao.pdf" if len(designacoes) == 1 else "designacoes.pdf"
 
         return send_file(
-            output,
+            io.BytesIO(pdf_bytes),
             mimetype="application/pdf",
             as_attachment=True,
-            download_name="designacoes.pdf"
+            download_name=nome
         )
 
     except Exception as e:
@@ -153,32 +170,6 @@ def gerar_pdf():
 # ------------------------------------------------------------
 # IMPRIMIR TODOS: um único PDF com todas as datas salvas
 # ------------------------------------------------------------
-def preencher_designacao(d, semana, locais):
-    """Preenche uma página do designacao.pdf e devolve os bytes do PDF."""
-    input_path = os.path.join(BASE, "designacao.pdf")
-    reader = PdfReader(input_path)
-    writer = PdfWriter()
-    writer.append(reader)
-
-    campos = {
-        "900_1_Text_SanSerif": d.get("nome", ""),
-        "900_2_Text_SanSerif": d.get("ajudante", ""),
-        "900_3_Text_SanSerif": semana,
-        "900_4_Text_SanSerif": f"{d.get('numero', '')}. {d.get('parte', '')}".strip(". "),
-        "900_5_CheckBox": "/Yes" if "principal" in locais else "/Off",
-        "900_6_CheckBox": "/Yes" if "salaB"     in locais else "/Off",
-        "900_7_CheckBox": "/Yes" if "salaC"     in locais else "/Off",
-    }
-
-    writer.update_page_form_field_values(
-        writer.pages[0], campos, auto_regenerate=False
-    )
-
-    buffer = io.BytesIO()
-    writer.write(buffer)
-    return buffer.getvalue()
-
-
 @app.route("/gerar-pdf-todos", methods=["POST"])
 def gerar_pdf_todos():
     try:
@@ -188,31 +179,21 @@ def gerar_pdf_todos():
         if not blocos:
             return jsonify({"erro": "Nenhum bloco enviado"}), 400
 
-        merged_writer = PdfWriter()
-
+        itens = []
         # Ordena por data (formato AAAA-MM-DD ordena corretamente como texto)
         for bloco in sorted(blocos, key=lambda b: b.get("semana", "")):
-            semana_raw = bloco.get("semana", "")
-            locais     = bloco.get("locais", [])
-
-            try:
-                semana = datetime.strptime(semana_raw, "%Y-%m-%d").strftime("%d/%m/%Y")
-            except ValueError:
-                semana = semana_raw
-
+            semana = formatar_semana(bloco.get("semana", ""))
+            locais = bloco.get("locais", [])
             for d in bloco.get("designacoes", []):
-                pdf_bytes = preencher_designacao(d, semana, locais)
-                merged_writer.append(PdfReader(io.BytesIO(pdf_bytes)))
+                itens.append((d, semana, locais))
 
-        if len(merged_writer.pages) == 0:
+        if not itens:
             return jsonify({"erro": "Nenhuma designação para gerar"}), 400
 
-        output = io.BytesIO()
-        merged_writer.write(output)
-        output.seek(0)
+        pdf_bytes, _ = gerar_pdf_bytes(itens)
 
         return send_file(
-            output,
+            io.BytesIO(pdf_bytes),
             mimetype="application/pdf",
             as_attachment=True,
             download_name="designacoes-todas.pdf"
